@@ -1,0 +1,194 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>WhatsApp voice bridge</title>
+<script type="module">
+  import { startEngine } from "/sdk/dist/engine.js";
+
+  const RATE = 16000; // the engine speaks 16 kHz mono Float32; Cartesia gets pcm_16000
+  const HOLD_MS = 180; // a gap this long is a real pause, not a late packet
+  const DEBUG = new URLSearchParams(location.search).get("debug") === "1";
+  const log = (...a) => {
+    const line = a.map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join(" ");
+    fetch("/log", { method: "POST", body: line }).catch(() => {});
+  };
+
+  let engine = null, engineState = "";
+  let busy = false; // ringing, dialing or talking
+  let inCall = false; // talking
+  let agent = null, agentReady = false, currentCall = null;
+  let session = null; // Promise<{ url, callId } | { ignore } | { error }>, prepared while the phone rings
+  let outQueue = []; // Float32Array chunks of the agent's voice, waiting to go to WhatsApp
+  let inBuf = []; // int16 samples from the caller, batched for Cartesia
+  let lastCallerAt = 0, userEndedAt = 0, ringTimer = 0;
+  let packets = 0, late = 0, worst = 0;
+
+  const beat = () => fetch(`/heartbeat?state=${encodeURIComponent(engineState)}&inCall=${busy ? 1 : 0}`).catch(() => {});
+  const setBusy = (v) => { busy = v; clearTimeout(ringTimer); if (v) ringTimer = setTimeout(() => { if (!inCall) { log("no answer, giving up"); engine?.hangup(); reset(); } }, 70000); beat(); };
+
+  // Audio quality at a glance: late packets are what makes the agent mishear and cut in.
+  setInterval(() => {
+    if (inCall && packets) log(`caller audio: ${packets} packets in 5 s, ${late} late, worst gap ${Math.round(worst)} ms`);
+    packets = late = worst = 0;
+  }, 5000);
+
+  const toB64 = (bytes) => {
+    let s = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return btoa(s);
+  };
+  const fromB64 = (b64) => {
+    const bin = atob(b64), view = new DataView(new ArrayBuffer(bin.length));
+    for (let i = 0; i < bin.length; i++) view.setUint8(i, bin.charCodeAt(i));
+    const out = new Float32Array(bin.length >> 1);
+    for (let i = 0; i < out.length; i++) out[i] = view.getInt16(i * 2, true) / 32768;
+    return out;
+  };
+
+  // A 16 kHz audio clock paces the voice we send to WhatsApp (silence when the agent is quiet).
+  const ctx = new AudioContext({ sampleRate: RATE });
+  const tick = ctx.createScriptProcessor(1024, 1, 1);
+  const mute = ctx.createGain();
+  mute.gain.value = 0;
+  tick.connect(mute).connect(ctx.destination);
+  tick.onaudioprocess = (e) => {
+    if (!inCall || !engine) return;
+    const size = e.outputBuffer.length;
+    // WhatsApp sends nothing while the caller is silent. Cartesia needs to hear that silence to
+    // know the turn ended. Fill it only after a real pause: silence squeezed between two late
+    // packets chops the caller's words.
+    if (agentReady && performance.now() - lastCallerAt > HOLD_MS) pushToAgent(new Float32Array(size));
+    const frame = new Float32Array(size);
+    let filled = 0;
+    while (filled < size && outQueue.length) {
+      const head = outQueue[0], n = Math.min(head.length, size - filled);
+      frame.set(head.subarray(0, n), filled);
+      filled += n;
+      if (n === head.length) outQueue.shift();
+      else outQueue[0] = head.subarray(n);
+    }
+    engine.mic(frame);
+  };
+
+  function callerAudio(pcm) {
+    const now = performance.now(), gap = now - lastCallerAt;
+    packets++;
+    if (gap > 90 && gap < 400) { late++; worst = Math.max(worst, gap); }
+    lastCallerAt = now;
+    if (agentReady) pushToAgent(pcm);
+  }
+
+  function pushToAgent(pcm) {
+    if (agent?.readyState !== WebSocket.OPEN) return;
+    for (const v of pcm) inBuf.push(Math.max(-32768, Math.min(32767, Math.round(v * 32767))));
+    if (inBuf.length < 640) return; // ~40 ms per event
+    const bytes = new Uint8Array(new Int16Array(inBuf).buffer);
+    inBuf = [];
+    agent.send(JSON.stringify({ type: "audio_input", audio: toB64(bytes) }));
+  }
+
+  const prepare = (phone, dir) =>
+    (session = fetch(`/cartesia-session?phone=${encodeURIComponent(phone || "")}&dir=${dir}`).then((r) => r.json()).catch((e) => ({ error: e.message })));
+
+  // The agent's voice arrives faster than it is spoken: let the goodbye finish before hanging up.
+  let finishing = false;
+  function finishCall() {
+    if (finishing || !inCall) return;
+    finishing = true;
+    const until = performance.now() + 10000;
+    const wait = setInterval(() => {
+      if (inCall && outQueue.length && performance.now() < until) return;
+      clearInterval(wait);
+      setTimeout(() => { if (inCall) engine.hangup(); }, 400);
+    }, 100);
+  }
+
+  async function openAgent() {
+    const { url, callId, error } = await session;
+    if (!url) throw new Error(error ?? "session failed");
+    if (!inCall) return;
+    currentCall = callId;
+    log("cartesia call", callId);
+    const ws = (agent = new WebSocket(url));
+    ws.onopen = () => ws.send(JSON.stringify({ type: "session_create", audio: { input_format: "pcm_16000", output_delivery: "as_available", continuous_input: true } }));
+    ws.onmessage = (m) => {
+      const ev = JSON.parse(m.data);
+      if (ev.type === "session_ready") { agentReady = true; log("agent ready"); }
+      else if (ev.type === "audio_output") {
+        if (userEndedAt) { log(`latency: ${Math.round(performance.now() - userEndedAt)} ms`); userEndedAt = 0; }
+        outQueue.push(fromB64(ev.audio));
+      }
+      else if (ev.type === "audio_output_clear") outQueue = []; // the caller interrupted
+      else if (ev.type === "turn_ended") {
+        if (ev.role === "user") userEndedAt = performance.now();
+        log(`[${ev.role}]`, ev.text ?? "");
+      }
+      else if (ev.type === "error") log("agent error", ev);
+      else if (ev.type === "call_ended" || ev.type === "session_ended") { log("agent ended the call"); finishCall(); }
+    };
+    ws.onclose = (e) => {
+      if (agent !== ws) return;
+      log("agent closed", e.code, e.reason);
+      agentReady = false;
+      finishCall();
+    };
+  }
+
+  function reset() {
+    const ws = agent, call = currentCall;
+    inCall = agentReady = finishing = false;
+    agent = currentCall = session = null;
+    outQueue = [];
+    inBuf = [];
+    userEndedAt = 0;
+    try { ws?.close(1000, "call ended"); } catch {}
+    if (call) fetch(`/call-ended?call=${encodeURIComponent(call)}`, { method: "POST" }).catch(() => {});
+    setBusy(false);
+  }
+
+  async function connect() {
+    const { url, error } = await fetch("/engine-url").then((r) => r.json());
+    if (!url) return log("engine url failed:", error);
+    engine = await startEngine(url, {
+      onState: (s) => { engineState = s; log("engine", s); beat(); },
+      onIncoming: async (id, peer, video, phone) => {
+        const from = phone || String(peer).split("@")[0];
+        if (busy || video) return; // rings on the phone and on the other devices
+        setBusy(true);
+        const mine = prepare(from, "in");
+        const s = await mine;
+        if (session !== mine) return; // the caller gave up meanwhile
+        // Not ours to answer: leave it ringing on the owner's phone instead of rejecting it.
+        if (!s.url) { log(s.ignore ? `incoming from ${from}: left for the phone` : `incoming from ${from}: ${s.error}`); return reset(); }
+        log("answering", from);
+        engine.answer();
+      },
+      onReady: async (id) => {
+        log("call connected", id);
+        inCall = true;
+        await ctx.resume();
+        openAgent().catch((e) => { log("agent failed:", e.message); engine.hangup(); });
+      },
+      onEnded: (id, reason) => { if (!busy) return; log("call ended:", reason); reset(); },
+      onPlay: callerAudio,
+      onLog: (line) => {
+        if (DEBUG || /erro|error|fail|falh|reject/i.test(line)) log("engine:", line);
+      },
+    });
+  }
+
+  new EventSource("/events").onmessage = async (m) => {
+    const cmd = JSON.parse(m.data);
+    if (cmd.type === "hangup") return engine?.hangup();
+    if (cmd.type !== "dial" || !engine || busy) return;
+    log("dialing", cmd.to);
+    setBusy(true);
+    const mine = prepare(cmd.to, "out");
+    const s = await mine;
+    if (session !== mine) return;
+    if (!s.url) { log("not dialing:", s.error ?? "no session"); return reset(); }
+    engine.call(cmd.to);
+  };
+
+  setInterval(beat, 10000);
+  connect().catch((e) => log("start failed:", e.message));
+</script>

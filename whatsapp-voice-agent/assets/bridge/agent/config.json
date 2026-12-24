@@ -1,0 +1,21 @@
+{
+  "name": "[[NOME DO AGENTE]]",
+  "description": "Atende e faz ligações de voz no WhatsApp pela ponte do Orkesio.",
+  "config": {
+    "initial_message": "Opa! Tudo bem?",
+    "language": { "primary": "pt" },
+    "timezone": "America/Sao_Paulo",
+    "model": { "id": "claude-sonnet-5", "fallback_strategy": { "type": "auto" } },
+    "audio": {
+      "input": { "noise_suppression": "auto" },
+      "output": { "voice_id": "[[ID DA VOZ]]" }
+    },
+    "turn": { "inactivity_check_in_secs": 8, "inactivity_end_call_secs": 20 },
+    "system_tools": { "end_call": { "pre_tool_speech": "auto" } },
+    "dynamic_variable_placeholders": {
+      "lead_name": "Marina",
+      "lead_context": "Conversa no WhatsApp até agora (mais antiga primeiro):\n15/12 10:40 Lead: Oi, vi o seu anúncio\n15/12 10:41 Eu: Oi, Marina! Posso te ligar 5 minutinhos?\n15/12 10:50 Lead: pode sim",
+      "call_direction": "você ligou para a pessoa"
+    }
+  }
+}

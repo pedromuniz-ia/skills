@@ -1,0 +1,17 @@
+{
+  "name": "whatsapp-voice-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=20.11" },
+  "scripts": {
+    "setup": "node setup.mjs",
+    "doctor": "node doctor.mjs",
+    "agent": "node agent.mjs",
+    "start": "node server.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@orkesio-labs/sdk-calls": "0.7.0"
+  }
+}
